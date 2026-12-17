@@ -18,9 +18,9 @@
  * ARCHITECTURE AT A GLANCE
  * -----------------------------------------------------------------------------
  *
- *   stdin pipe ──► [ flat byte buffer ] ──► item_t slices (zero-copy!)
+ *   stdin pipe ──► [ flat byte buffer ] ──► item_t slices (zero-copy)
  *                                                  │
- *   /dev/tty   ◄── [ single frame buf ] ◄── [ differential renderer ]
+ *   /dev/tty   ◄── [ reusable frame buf ] ◄── [ differential renderer ]
  *        │                                         ▲
  *        └── raw keypresses ──► [ ESC decoder ] ───┘
  *                                     │ (Enter)
@@ -28,69 +28,72 @@
  *                                stdout pipe (chosen val + '\n')
  *
  * -----------------------------------------------------------------------------
- * WHY IT IS FAST (and why comments are free)
+ * WHY IT IS FAST (and why comments don't slow it down)
  * -----------------------------------------------------------------------------
- * C strips every comment before compilation — all of this prose adds 0 bytes
- * to the compiled binary and 0 nanoseconds at runtime. The runtime speed comes
- * from five small, concrete ideas you will see in action below:
+ * The C preprocessor strips comments during translation, so this prose adds no
+ * executable instructions and zero runtime cost. The speed comes from five
+ * concrete techniques you will see below:
  *
- *   1. Zero-copy arena parsing (§4): All of stdin is read into one flat buffer.
- *      Each item is just two (pointer, length) slices into that buffer — no
- *      per-line malloc() and no string copying.
- *   2. Amortized 2x buffer growth (§2, §4): Buffers double in capacity when
- *      full, keeping appends O(1) amortized instead of O(N^2).
- *   3. Differential redraws (§7): We remember what was last drawn on each
- *      visible row. Pressing `j` only redraws 2 rows instead of the whole list.
- *   4. Single-pass truncation with O(1) rollback (§6): Instead of measuring
- *      every line's display width before drawing it, we draw in one pass and
- *      bookmark the last safe ellipsis cut point. If a line overflows, we just
- *      rewind `frame.len` to that bookmark.
- *   5. Frame batching & input coalescing (§7, §8): A whole redraw is built in
- *      one reusable userspace buffer (zero heap allocations per keypress) and
- *      flushed in one atomic synchronized burst. Queued keystrokes are drained
- *      before painting so rapid repeats skip intermediate frames.
+ *   1. Zero-copy arena parsing (§4): All of stdin is read into one contiguous
+ *      buffer. Each item stores two (pointer, length) slices into that buffer —
+ *      no per-line malloc() and no string copying.
+ *   2. Geometric 2x buffer growth (§2, §4): Buffers double in capacity when
+ *      full, keeping appends O(1) amortized instead of risking O(N^2) copies.
+ *   3. Differential row redraws (§7): Each draw scans the visible rows in
+ *      O(height) and only repaints rows whose item or selection changed. Moving
+ *      within the viewport repaints 2 rows; scrolling repaints all visible rows.
+ *   4. Single-pass truncation with O(1) rollback (§6): Instead of pre-scanning
+ *      every line's width before drawing it, we draw in one pass and bookmark
+ *      the last safe ellipsis cut point. If a line overflows, we rewind
+ *      `frame.len` to that bookmark.
+ *   5. Frame batching & input coalescing (§7, §8): A redraw is assembled in
+ *      one reusable userspace buffer (no steady-state allocations once sized)
+ *      and flushed inside DEC Mode 2026 synchronized-update markers. Queued
+ *      movement keys in the current read chunk are applied before painting once.
  *
  * -----------------------------------------------------------------------------
  * HOW TO READ THIS FILE (5 PASSES)
  * -----------------------------------------------------------------------------
  * C requires functions to be declared before they are called, so this file
- * builds bottom-up from primitives (§1) to main() (§10). You don't need to
- * read it linearly on your first try — search for `§1`..`§10` to jump between
- * sections and take it in passes:
+ * builds bottom-up from primitives to main(). You don't need to read it
+ * linearly — search for `[§1]`..`[§10]` (with brackets) to jump straight to
+ * any section heading:
  *
  *   Pass 1 — Big picture:
- *     Read §1 (Types & Constants), then jump straight to §10 (main) and
- *     §9 (run_picker). That gives you the whole lifecycle in ~100 lines.
+ *     Read §1 (Types & Constants), then jump to §10 (main) and §9 (run_picker)
+ *     to see the entire lifecycle end to end.
  *
- *   Pass 2 — Memory & zero-copy parsing:
+ *   Pass 2 — C memory & zero-copy parsing:
  *     Read §2 (Memory & Dynamic Buffer) and §4 (NUL-Framed Parser).
- *     C concepts: realloc, size_t overflow guards, pointer+length slices.
+ *     Concepts: realloc, pointer invalidation, size_t overflow guards, slices.
  *
  *   Pass 3 — Unix terminals & race-free signals:
- *     Read §3 (POSIX I/O) and §5 (/dev/tty, Raw Mode & Cursor Query).
- *     C/Unix concepts: termios, volatile sig_atomic_t, sigprocmask + pselect.
+ *     Read §2 (signal flags/handlers), §3 (POSIX I/O), §5 (/dev/tty, Raw Mode
+ *     & Cursor Query), and §9 (sigprocmask + pselect).
+ *     Concepts: termios, volatile sig_atomic_t, atomic signal unblocking.
  *
- *   Pass 4 — Fast, flicker-free rendering:
- *     Read §6 (ANSI SGR, UTF-8 & Rollback Truncation) and §7 (Screen Diffing).
- *     C/Terminal concepts: CSI escape codes, wcwidth, DEC 2026 sync updates.
+ *   Pass 4 — Fast rendering & terminal text handling:
+ *     Read §6 (ANSI SGR, UTF-8/wcwidth & Rollback Truncation) and §7
+ *     (Differential Renderer & Viewport Management).
+ *     Concepts: CSI escape codes, bytes vs columns, DEC 2026 sync updates.
  *
  *   Pass 5 — Keyboard input state machine:
- *     Read §8 (Escape Sequences & Key Decoder).
- *     C/Terminal concepts: Ctrl bitmask (& 0x1f), ESC ambiguity timeout, tables.
+ *     Read §8 (Navigation & Terminal Key Decoder).
+ *     Concepts: Ctrl bitmask (& 0x1f), ESC ambiguity timeout, lookup tables.
  *
  * -----------------------------------------------------------------------------
- * TABLE OF CONTENTS
+ * SECTION INDEX (search with brackets, e.g. "[§7]", to jump to the heading)
  * -----------------------------------------------------------------------------
- *   §1  Configuration, ANSI Escape Codes & Data Structures
- *   §2  Terminal Safety Guard, Signals, Memory & Byte Buffers
- *   §3  Robust POSIX I/O Helpers
- *   §4  Zero-Copy Line Parser & NUL Framing
- *   §5  Controlling Terminal (/dev/tty), Raw Mode & Cursor Query
- *   §6  Row Rendering: ANSI Colors, UTF-8 Width & Single-Pass Truncation
- *   §7  Differential Screen Renderer & Viewport Management
- *   §8  Navigation & Terminal Key Decoder
- *   §9  Event Loop & Signal Architecture (run_picker)
- *   §10 Entry Point (main)
+ *   §1   Configuration, ANSI Escape Codes & Data Structures
+ *   §2   Terminal Safety Guard, Signals, Memory & Byte Buffers
+ *   §3   Robust POSIX I/O Helpers
+ *   §4   Zero-Copy Line Parser & NUL Framing
+ *   §5   Controlling Terminal (/dev/tty), Raw Mode & Cursor Query
+ *   §6   Row Rendering: ANSI Colors, UTF-8 Width & Single-Pass Truncation
+ *   §7   Differential Screen Renderer & Viewport Management
+ *   §8   Navigation & Terminal Key Decoder
+ *   §9   Event Loop & Signal Architecture (run_picker)
+ *   §10  Entry Point (main)
  */
 
 /*
@@ -111,7 +114,8 @@
 
 #include <errno.h>       /* errno, EINTR */
 #include <fcntl.h>       /* open(), O_RDWR, O_CLOEXEC */
-#include <locale.h>      /* setlocale(), LC_CTYPE (needed for UTF-8 wcwidth) */
+#include <limits.h>      /* INT_MAX */
+#include <locale.h>      /* setlocale(), LC_CTYPE (needed for multibyte wcwidth) */
 #include <signal.h>      /* sigaction(), sigprocmask(), SIGWINCH, SIGINT... */
 #include <stdarg.h>      /* va_list, va_start, va_end (variadic buf_fmt) */
 #include <stdbool.h>     /* bool, true, false */
@@ -128,7 +132,7 @@
 
 
 /* =============================================================================
- * §1  Configuration, ANSI Escape Codes & Data Structures
+ * [§1] Configuration, ANSI Escape Codes & Data Structures
  * =============================================================================
  * Start here on Pass 1. Every compile-time constant, ANSI escape sequence,
  * and struct used in the program lives in this section.
@@ -136,10 +140,11 @@
 
 /*
  * [C idiom] Why an `enum` instead of `#define` or `static const int`?
- * In C (unlike C++), a `const int` is NOT a true compile-time constant (you
- * cannot use it as a `switch` case or array size), while `#define` macros are
- * blind text substitutions invisible to debuggers. Unnamed `enum` values give
- * you real, typed compile-time integer constants.
+ * In C11 (unlike C++), a `const int` is not an integer constant expression, so
+ * it cannot be used in `switch` case labels or file-scope fixed array bounds
+ * (even though block-scope VLAs may use one). Meanwhile `#define` performs
+ * preprocessor token substitution without C scope or type checking. Unnamed
+ * `enum` values give you real, scoped integer constant expressions.
  */
 enum {
 	ESC_DELAY_MS   = 100, /* Wait window to tell lone Esc from an arrow key */
@@ -189,23 +194,24 @@ enum {
  *
  * [C detail] `static` at file scope means "private to this .c file" (internal
  * linkage). Declaring `const char NAME[]` as an array instead of a `const char
- * *` pointer avoids an extra pointer indirection and lets the compiler fold
- * `strlen(SGR_...)` into a compile-time constant at -O2.
+ * *` pointer stores the bytes directly with no separate pointer object and
+ * makes the byte length available at compile time via `sizeof(NAME) - 1`.
  */
 static const char SGR_RESET[]    = "\x1b[0m";    /* Reset all text attributes */
 static const char SGR_POINTER[]  = "\x1b[;1;32m";/* Reset + bold + green ('*') */
 static const char SGR_CURRENT[]  = "\x1b[;32m";  /* Reset + green (selected) */
 static const char SGR_NORMAL[]   = "\x1b[;37m";  /* Reset + light gray/white */
 static const char SGR_HEADER[]   = "\x1b[;2;37m";/* Reset + dim + white */
-static const char SGR_DIM[]      = "\x1b[2m";    /* Dim only (for '␍' symbol) */
 static const char SGR_FG_GREEN[] = "\x1b[32m";   /* Foreground green only */
 static const char SGR_FG_WHITE[] = "\x1b[37m";   /* Foreground white only */
+static const char SYM_CR_DIM[]   = "\x1b[2m"     /* Dim attribute + UTF-8 U+240D */
+                                   "\xe2\x90\x8d";/* SYMBOL FOR CR: '␍' */
 
 /*
  * Terminal control sequences (non-color CSI / DEC Private Mode commands).
  *
  * [C detail] Adjacent string literals separated only by whitespace/comments
- * are concatenated at compile time into one single contiguous byte array.
+ * are concatenated at compile time into one contiguous byte array.
  */
 static const char TERM_SHOW_CURSOR[]  = "\x1b[?25h"; /* DECTCEM: show cursor */
 static const char TERM_ERASE_BELOW[]  = "\x1b[J";    /* ED0: clear to screen end */
@@ -213,16 +219,16 @@ static const char TERM_ERASE_EOL[]    = "\x1b[K";    /* EL0: clear to line end *
 static const char TERM_NEXT_LINE[]    = "\n\x1b[G";  /* Newline + column 1 */
 static const char TERM_CPR_QUERY[]    = "\x1b[?25l"  /* DECTCEM: hide cursor first... */
                                         "\x1b[6n";   /* ...then ask row;col (DSR) */
-static const char FRAME_PREFIX[]      = "\x1b[?2026h"/* Sync update ON (atomic paint) */
+static const char FRAME_PREFIX[]      = "\x1b[?2026h"/* Sync update ON (request batch) */
                                         "\x1b[?7l"   /* Auto-wrap OFF (no wrap scroll) */
                                         "\x1b[?25l"; /* Keep cursor hidden */
 static const char FRAME_SUFFIX[]      = "\x1b[?7h"   /* Auto-wrap ON (restore) */
-                                        "\x1b[?2026l";/* Sync update OFF (paint now!) */
+                                        "\x1b[?2026l";/* Sync update OFF (present frame) */
 
 /*
  * Growable byte buffer (like Go's `[]byte` or `bytes.Buffer`).
  * Used for three things: reading all of stdin, buffering /dev/tty keypresses,
- * and assembling each rendered screen frame before a single flush.
+ * and assembling each rendered screen frame before flushing.
  */
 typedef struct {
 	char  *data; /* Heap-allocated byte array (NULL until first append) */
@@ -231,13 +237,13 @@ typedef struct {
 } buf_t;
 
 /*
- * One parsed input line — represented as two ZERO-COPY slices into stdin_buf.
+ * One parsed input line — represented as two zero-copy slices into stdin_buf.
  *
- * [C contrast] Standard C strings are NUL-terminated (`char *` ending in '\0'),
- * which means you can't take a substring without copying or mutating the
- * buffer, and you can't hold embedded NUL bytes. Pairing a `const char *`
- * pointer with an explicit `size_t` length solves both problems and avoids
- * calling `strlen()` repeatedly.
+ * [C contrast] Standard C strings are NUL-terminated (`char *` ending in '\0').
+ * While you can borrow a suffix by advancing a pointer, taking an arbitrary
+ * bounded substring (ending before the original '\0') requires copying or
+ * mutating the buffer, and embedded NUL bytes terminate the string early.
+ * Pairing a `const char *` with an explicit `size_t` length avoids both limits.
  */
 typedef struct {
 	const char *val;       /* Slice printed to stdout when picked */
@@ -300,17 +306,16 @@ typedef enum {
 
 
 /* =============================================================================
- * §2  Terminal Safety Guard, Signals, Memory & Byte Buffers
+ * [§2] Terminal Safety Guard, Signals, Memory & Byte Buffers
  * =============================================================================
  * Low-level building blocks shared by the rest of the program.
  */
 
 /*
- * File-scope terminal state used ONLY to restore cooked mode on exit or OOM.
+ * File-scope terminal state used to restore cooked mode on exit or OOM.
  * Why global? `atexit(tty_restore)` accepts a `void (*)(void)` callback with
- * no context argument, and `xrealloc()` must restore the terminal before
- * printing an error and exiting — otherwise the user's shell is left broken
- * in raw mode (no echo, broken Enter).
+ * no context argument, and `die_oom()` tries to restore the terminal before
+ * printing an error and exiting so the user's shell isn't left in raw mode.
  */
 static struct {
 	int            fd;
@@ -319,17 +324,18 @@ static struct {
 } tty_state = { .fd = -1 };
 
 /*
- * Signal flags set asynchronously by the OS kernel.
+ * Flags set by signal handlers when the OS kernel delivers a signal.
  *
  * [C / POSIX idiom] Why `volatile sig_atomic_t`?
- *   1. `sig_atomic_t` guarantees reads and writes are atomic (never torn in
- *      half) even when a signal interrupts the CPU mid-instruction.
- *   2. `volatile` forbids the compiler from caching the value in a register or
- *      optimizing away repeated checks inside a loop, since a signal handler
- *      can change it outside normal control flow.
+ *   1. `sig_atomic_t` is the integer type C guarantees can be accessed as an
+ *      atomic entity even when an asynchronous signal interrupts execution.
+ *   2. `volatile` prevents the compiler from hoisting or eliminating loads and
+ *      stores of these flags across loop iterations (note: `volatile` is for
+ *      signal handlers and memory-mapped I/O, not multithreaded synchronization).
  *   3. Signal handlers ONLY flip these flags — calling malloc(), fprintf(), or
- *      most libc functions from a signal handler is undefined behavior and can
- *      deadlock if the signal arrived while malloc() held a lock.
+ *      other non-async-signal-safe functions inside a handler is undefined
+ *      behavior and can deadlock if the signal arrived while malloc() held a
+ *      lock.
  */
 static volatile sig_atomic_t got_winch = 0; /* Terminal window resized */
 static volatile sig_atomic_t got_quit  = 0; /* SIGINT/SIGTERM/SIGHUP/SIGQUIT */
@@ -338,7 +344,7 @@ static volatile sig_atomic_t got_quit  = 0; /* SIGINT/SIGTERM/SIGHUP/SIGQUIT */
 static void on_sigwinch(int sig) { (void)sig; got_winch = 1; }
 static void on_sigquit(int sig)  { (void)sig; got_quit  = 1; }
 
-/* Restore the user's original terminal settings (safe to call multiple times). */
+/* Best-effort restore of the user's original terminal settings (idempotent). */
 static void tty_restore(void) {
 	if (tty_state.raw_active && tty_state.fd >= 0) {
 		tcsetattr(tty_state.fd, TCSANOW, &tty_state.orig);
@@ -347,7 +353,21 @@ static void tty_restore(void) {
 }
 
 /*
- * Checked `realloc` wrapper: restores the terminal and aborts cleanly on OOM.
+ * Abort cleanly on out-of-memory or size overflow.
+ *
+ * [C11 keyword] `_Noreturn` tells the compiler and reader that this function
+ * never returns to its caller. Note that on OOM we restore cooked termios
+ * settings (best-effort) before printing to stderr, though we do not attempt
+ * to write escape sequences to re-show the cursor.
+ */
+static _Noreturn void die_oom(void) {
+	tty_restore();
+	fprintf(stderr, "fzb: out of memory\n");
+	exit(EXIT_ERROR);
+}
+
+/*
+ * Checked `realloc` wrapper: aborts cleanly on allocation failure.
  *
  * [C gotcha] `realloc(ptr, 0)` has implementation-defined behavior across OSes
  * (it may return NULL on success or free `ptr`). Passing `size ? size : 1`
@@ -355,21 +375,17 @@ static void tty_restore(void) {
  */
 static void *xrealloc(void *ptr, size_t size) {
 	void *p = realloc(ptr, size ? size : 1);
-	if (!p) {
-		tty_restore();
-		fprintf(stderr, "fzb: out of memory\n");
-		exit(EXIT_ERROR);
-	}
+	if (!p) die_oom();
 	return p;
 }
 
 /*
  * Append `n` raw bytes to `b`, growing geometrically when capacity is exceeded.
  *
- * [Performance] Starting at 4096 bytes (one typical OS memory page) and
- * doubling capacity gives amortized O(1) cost per byte appended. Growing by a
- * fixed chunk (e.g., +4096 each time) would copy the whole buffer over and
- * over, degrading to O(N^2) on large inputs!
+ * [Performance] Starting at 4096 bytes (a common initial chunk — 4 KiB page on
+ * x86_64, 16 KiB on Apple Silicon) and doubling capacity gives amortized O(1)
+ * cost per byte appended. Growing by a fixed increment can degrade to O(N^2)
+ * copying whenever `realloc()` cannot extend the block in place.
  *
  * [C safety] `size_t` is unsigned, so `b->len + n` would silently wrap around
  * on overflow. Checking `n > SIZE_MAX - b->len` first is the standard
@@ -377,7 +393,7 @@ static void *xrealloc(void *ptr, size_t size) {
  */
 static void buf_add(buf_t *b, const void *src, size_t n) {
 	if (n == 0) return;
-	if (n > SIZE_MAX - b->len) xrealloc(NULL, SIZE_MAX);
+	if (n > SIZE_MAX - b->len) die_oom();
 
 	size_t need = b->len + n;
 	if (need > b->cap) {
@@ -396,8 +412,9 @@ static void buf_str(buf_t *b, const char *s) {
 }
 
 /*
- * Format a short string (like `\x1b[12A`) directly into a tiny stack buffer
- * and append it to `b` — zero heap allocations.
+ * Format a short string (like `\x1b[12A`) into a small stack buffer (`tmp`),
+ * then append it to `b`. Formatting itself uses no heap memory (`buf_add` may
+ * still grow `b` if needed).
  */
 static void buf_fmt(buf_t *b, const char *fmt, ...) {
 	char tmp[64];
@@ -425,11 +442,11 @@ static int64_t now_ms(void) {
 }
 
 /*
- * Return the byte length of the next UTF-8 character in `s` (1..4).
- * Falls back to 1 byte on invalid or incomplete sequences so callers always
- * make forward progress and can't infinite-loop on malformed input.
+ * Return the byte length of the next multibyte character in `s` under the
+ * active LC_CTYPE locale (UTF-8 when available). Falls back to 1 byte on NUL,
+ * invalid, or incomplete sequences so callers always make forward progress.
  */
-static size_t utf8_char_len(const uint8_t *s, size_t len) {
+static size_t mb_char_len(const uint8_t *s, size_t len) {
 	mbstate_t st = {0};
 	size_t n = mbrtowc(NULL, (const char *)s, len, &st);
 	return (n == 0 || n == (size_t)-1 || n == (size_t)-2) ? 1 : n;
@@ -437,7 +454,7 @@ static size_t utf8_char_len(const uint8_t *s, size_t len) {
 
 
 /* =============================================================================
- * §3  Robust POSIX I/O Helpers
+ * [§3] Robust POSIX I/O Helpers
  * =============================================================================
  * Raw kernel syscalls (`read`, `write`) are minimal and fast, but POSIX allows
  * them to transfer fewer bytes than requested ("short writes") or return -1
@@ -463,11 +480,10 @@ static int write_all(int fd, const void *data, size_t len) {
 /*
  * Slurp all of STDIN_FILENO into a single contiguous buffer in 8 KiB chunks.
  *
- * [Performance + correctness] Why `read()` instead of `fgets()` / `getline()`?
- *   1. `fzb` supports embedded NUL (`\0`) bytes inside lines for val\0disp
- *      framing; stdio line helpers treat `\0` awkwardly with C string APIs.
- *   2. Reading everything into ONE flat buffer lets §4 slice lines in place
- *      with zero per-line allocations and great CPU cache locality.
+ * [Performance] Why read into one flat buffer instead of line-by-line helpers
+ * like `getline()` (which does handle embedded NULs)?
+ * Owning one contiguous backing buffer lets §4 slice every line in place with
+ * zero per-line heap allocations, zero string copies, and strong cache locality.
  */
 static bool read_stdin_all(buf_t *out) {
 	char tmp[8192];
@@ -485,25 +501,33 @@ static bool read_stdin_all(buf_t *out) {
 
 
 /* =============================================================================
- * §4  Zero-Copy Line Parser & NUL Framing
+ * [§4] Zero-Copy Line Parser & NUL Framing
  * =============================================================================
  * Splits the flat `stdin` buffer into an array of `item_t` slices:
  *
- *   stdin_buf:  "main\0\0* main (2m)\nfeat\0feat (1h)\n\0Remote\n"
- *                ▲     ▲               ▲    ▲           ▲
- *   items[0]:    val   disp            │    │           │ (init_cursor = 0)
- *   items[1]:                          val  disp        │
- *   items[2]:                                           disp (is_header = true)
+ *   stdin_buf:  "main\0\0* main\nfeat\0feat (1h)\n\0Remote\n"
+ *                ^       ^       ^     ^            ^
+ *   items[0]:    val     disp    |     |            |  (init_cursor = 0)
+ *   items[1]:                    val   disp         |
+ *   items[2]:                                       disp (is_header = true)
  *
- * Notice that `stdin_buf` must stay alive until `main()` finishes printing the
- * chosen `val` — because every `item_t` holds pointers directly into it!
+ * [Crucial C lifetime & pointer-invalidation rule]
+ * Every `item_t` holds raw pointers directly into `stdin_buf.data`. That is
+ * only safe because:
+ *   1. `read_stdin_all()` finishes BEFORE `parse_items()` creates any slices.
+ *      If `stdin_buf` ever called `realloc()` afterward, the allocator could
+ *      move the buffer to a new address, turning every slice into a dangling
+ *      pointer (use-after-free).
+ *   2. `stdin_buf` stays alive until `main()` finishes printing the chosen val.
  */
 
 /* Parse one line slice (without its '\n') and append it to `list`. */
 static void push_item(item_vec_t *list, const char *line, size_t len, int *init_cursor) {
+	/* Keep item indices within `int` range (INT_MAX items would exceed 80 GB). */
+	if (list->len >= (size_t)INT_MAX) die_oom();
 	if (list->len == list->cap) {
 		size_t next = list->cap ? list->cap * 2 : 64;
-		if (next > SIZE_MAX / sizeof(item_t)) xrealloc(NULL, SIZE_MAX);
+		if (next > SIZE_MAX / sizeof(item_t)) die_oom();
 		list->data = xrealloc(list->data, next * sizeof(item_t));
 		list->cap = next;
 	}
@@ -519,7 +543,8 @@ static void push_item(item_vec_t *list, const char *line, size_t len, int *init_
 
 	/*
 	 * Scan for the first NUL separator using `memchr` (not `strchr`, since
-	 * `line` is not NUL-terminated; libc also SIMD-vectorizes `memchr`).
+	 * `line` is bounded by `len`, not NUL-terminated; optimized libc builds
+	 * often vectorize `memchr` with SIMD instructions).
 	 */
 	const char *nul = (len > 0) ? memchr(line, '\0', len) : NULL;
 	if (nul == line) {
@@ -577,12 +602,12 @@ static int parse_items(const char *data, size_t len, item_vec_t *list, int *init
 
 
 /* =============================================================================
- * §5  Controlling Terminal (/dev/tty), Raw Mode & Cursor Query
+ * [§5] Controlling Terminal (/dev/tty), Raw Mode & Cursor Query
  * =============================================================================
- * Because `fzb` runs inside pipelines (`git branch | fzb` or `b=$(... | fzb)`),
- * stdin and stdout are BOTH pipes — NOT your terminal! So `fzb` opens
- * `/dev/tty` directly to talk to the user's controlling terminal for drawing
- * and reading keypresses.
+ * Because `fzb` runs inside pipelines (`git branch | fzb`) and command
+ * substitutions (`b=$(git branch | fzb)`), stdin is redirected and stdout may
+ * be too. Opening `/dev/tty` directly keeps all interactive drawing and
+ * keypress reads completely independent of stdin and stdout.
  */
 
 /*
@@ -733,18 +758,21 @@ static int tty_query_cursor_col(int fd, buf_t *typed) {
 
 
 /* =============================================================================
- * §6  Row Rendering: ANSI Colors, UTF-8 Width & Single-Pass Truncation
+ * [§6] Row Rendering: ANSI Colors, UTF-8 Width & Single-Pass Truncation
  * =============================================================================
- * Turns one `item_t` into terminal bytes inside `p->frame`. Three tricky
+ * Turns one `item_t` into terminal bytes inside `p->frame`. Three subtle
  * problems happen together on every row:
- *   1. Preserving ANSI colors from tools like `git --color=always` without
- *      letting a line's `\x1b[0m` reset wipe out `fzb`'s green selection color
- *      (and stripping non-SGR escape sequences so untrusted input can't hijack
- *      the cursor or clear the screen).
- *   2. Measuring true terminal column width of UTF-8 characters (combining
- *      accents take 0 columns, Latin takes 1, CJK/emoji take 2, tabs expand to
- *      the next multiple of 8).
- *   3. Truncating overlong lines with `··` in ONE pass without pre-scanning.
+ *   1. Preserving ANSI SGR color sequences from tools like `git --color=always`
+ *      without letting a line's `\x1b[0m` reset wipe out `fzb`'s green current-
+ *      row style, while neutralizing other escape sequences by dropping their
+ *      leading ESC byte (e.g., `ESC[2Jfoo` displays harmlessly as `[2Jfoo`).
+ *   2. Best-effort column accounting: bytes, Unicode code points, grapheme
+ *      clusters, and terminal cells are four different units. We use the active
+ *      locale's `mbrtowc()` + `wcwidth()` to estimate per-character column
+ *      widths (0 for combining marks, 1 for Latin, 2 for wide CJK/emoji; tabs
+ *      expand to the next multiple of 8). Complex grapheme clusters (such as
+ *      ZWJ emoji sequences or variation selectors) can still differ by terminal.
+ *   3. Truncating overlong lines with `··` in one pass without pre-scanning.
  */
 
 /*
@@ -773,9 +801,9 @@ static void emit_sgr_sequence(buf_t *b, const char *seq, size_t len,
 }
 
 /*
- * Check if `s[0..len)` begins with a valid SGR color sequence (`\x1b[...m`
- * containing only digits, `;`, or `:` subparameter separators). Returns its
- * full byte length if valid, or 0 otherwise.
+ * Check if `s[0..len)` begins with restricted SGR syntax (`\x1b[` + digits,
+ * `;`, or `:` subparameter separators + `m`). Validates syntax only, not
+ * individual SGR parameter semantics. Returns full byte length, or 0.
  */
 static size_t try_parse_sgr(const char *s, size_t len) {
 	if (len < 3 || s[0] != 0x1b || s[1] != '[') return 0;
@@ -786,9 +814,11 @@ static size_t try_parse_sgr(const char *s, size_t len) {
 }
 
 /*
- * Terminal display width of one Unicode code point (0, 1, or 2 columns).
- * Older libc tables sometimes return -1 for newer Unicode emoji (>= U+1F000);
- * treating those as width 2 avoids misaligning truncation on modern terminals.
+ * Best-effort column width of one wide character (0, 1, or 2 cells) using the
+ * active locale's `wcwidth()` table. When `wcwidth()` returns -1 (unknown /
+ * newer code point), we use a pragmatic heuristic: treat `>= U+1F000` (which
+ * covers most modern emoji blocks, though also some non-emoji symbols) as
+ * width 2, and everything else as width 1.
  */
 static int codepoint_width(wchar_t wc) {
 	int gw = wcwidth(wc);
@@ -875,8 +905,7 @@ static void render_row(picker_t *p, row_state_t row) {
 			if (ch == '\t') {
 				for (int i = 0; i < gw; i++) buf_add(&p->frame, " ", 1);
 			} else {
-				buf_str(&p->frame, SGR_DIM);
-				buf_str(&p->frame, "\xe2\x90\x8d"); /* UTF-8 U+240D SYMBOL FOR CR: '␍' */
+				buf_str(&p->frame, SYM_CR_DIM);
 				buf_str(&p->frame, base_sgr);
 			}
 			col_w += gw;
@@ -884,7 +913,7 @@ static void render_row(picker_t *p, row_state_t row) {
 			continue;
 		}
 
-		/* 3. Regular text: decode next UTF-8 code point (ASCII & multi-byte). */
+		/* 3. Regular text: decode next character under the active LC_CTYPE locale. */
 		mbstate_t st = {0};
 		wchar_t wc = 0;
 		size_t step = mbrtowc(&wc, s + pos, slen - pos, &st);
@@ -928,26 +957,30 @@ truncate:
 
 
 /* =============================================================================
- * §7  Differential Screen Renderer & Viewport Management
+ * [§7] Differential Screen Renderer & Viewport Management
  * =============================================================================
- * Keeps the inline picker fast and completely flicker-free:
+ * Keeps the inline picker fast and reduces terminal flicker:
  *   - Frame batching: every escape code and row for one frame is appended into
- *     `p->frame`, then written in one burst bracketed by DEC Mode 2026
- *     synchronized output (`\x1b[?2026h` ... `\x1b[?2026l`). Modern terminals
- *     (Ghostty, Kitty, iTerm2, WezTerm, Alacritty) buffer the bytes and paint
- *     the entire frame in one vblank; older terminals safely ignore Mode 2026.
- *   - Differential drawing: `p->drawn[r]` remembers the exact `{item_index,
- *     is_current}` last written to screen row `r`. Moving down one line only
- *     modifies 2 rows, so only 2 rows are formatted and written to `/dev/tty`!
+ *     `p->frame`, then written to `/dev/tty` bracketed by DEC Mode 2026
+ *     synchronized-output markers (`\x1b[?2026h` ... `\x1b[?2026l`). Note that
+ *     the flush issues three `write_all()` calls (not one atomic syscall), so
+ *     Mode 2026 is a terminal-side hint: supporting terminals (Ghostty, Kitty,
+ *     iTerm2, WezTerm, Alacritty) buffer and present the frame together, while
+ *     older terminals safely ignore it.
+ *   - Differential drawing: `p->drawn[r]` caches the `{item_index, is_current}`
+ *     last written to screen row `r`. Each draw scans all visible rows in
+ *     O(height). When the viewport stays put, moving by 1 line only repaints 2
+ *     rows; when the viewport scrolls, every visible row's `item_index` shifts
+ *     so all visible rows repaint.
  */
 
-/* Flush the accumulated frame to `/dev/tty` and reuse the buffer's memory. */
+/* Flush the accumulated frame to `/dev/tty` and reuse the buffer's capacity. */
 static void picker_flush(picker_t *p) {
 	if (p->frame.len == 0) return;
 	write_all(p->tty_fd, FRAME_PREFIX, sizeof(FRAME_PREFIX) - 1);
 	write_all(p->tty_fd, p->frame.data, p->frame.len);
 	write_all(p->tty_fd, FRAME_SUFFIX, sizeof(FRAME_SUFFIX) - 1);
-	p->frame.len = 0; /* Keep allocated capacity -> 0 mallocs on future frames! */
+	p->frame.len = 0; /* Keep capacity so steady-state frames avoid realloc */
 }
 
 /*
@@ -999,6 +1032,14 @@ static void update_scroll_window(picker_t *p) {
 /*
  * Queue drawing commands into `p->frame` for every visible row that changed
  * since the last frame (or every row when `force_all` is true).
+ *
+ * Why `{item_index, is_current}` is a complete cache key: item text is
+ * immutable after startup, and any terminal resize calls `picker_redraw()`
+ * which passes `force_all = true`.
+ *
+ * [C subtlety] `xrealloc()` leaves newly grown `drawn[]` entries uninitialized.
+ * Setting `force_all = true` when resizing ensures the `||` below short-
+ * circuits before reading `p->drawn[r]`, overwriting every entry cleanly.
  */
 static void picker_draw(picker_t *p, bool force_all) {
 	update_scroll_window(p);
@@ -1026,9 +1067,9 @@ static void picker_draw(picker_t *p, bool force_all) {
 
 /*
  * Claim `p->height` inline rows below the prompt and paint the first frame.
- * Printing `height - 1` newlines forces the terminal to scroll up ONCE if we
- * started near the bottom of the window; jumping back up `height - 1` rows
- * lands cleanly on row 0 of our freshly reserved viewport.
+ * Printing `height - 1` newlines scrolls the terminal as many lines as needed
+ * if we started near the bottom of the window; jumping back up `height - 1`
+ * rows lands on row 0 of our reserved viewport.
  */
 static void picker_start(picker_t *p, int start_col) {
 	p->start_col = start_col;
@@ -1057,19 +1098,22 @@ static void picker_redraw(picker_t *p) {
 
 
 /* =============================================================================
- * §8  Navigation & Terminal Key Decoder
+ * [§8] Navigation & Terminal Key Decoder
  * =============================================================================
  * Translates raw bytes from `/dev/tty` into `action_t` commands and moves the
  * cursor while skipping `\0display` header rows.
  *
  * Terminal keyboard encoding primer:
  *   - Plain keys send ASCII bytes ('j', 'k', 'g', 'G', 'q').
- *   - Enter in raw mode sends CR ('\r', 0x0d), NOT LF ('\n').
+ *   - Enter commonly sends CR ('\r', 0x0d) in raw mode because `cfmakeraw()`
+ *     disables CR-to-NL translation (`ICRNL`), though terminal configs can vary.
  *   - Ctrl+letter sends `letter & 0x1f` (0x01..0x1a).
- *   - Special keys (Arrows, Home, End, PgUp, PgDn) send multi-byte ANSI
- *     sequences starting with ESC (0x1b), followed by `[` (CSI) or `O` (SS3),
- *     optional parameter bytes (0x20..0x3f), and a final byte (0x40..0x7e).
- *   - Ambiguity: pressing literal `Esc` ALSO sends a single `0x1b`! That's
+ *   - Special keys (Arrows, Home, End, PgUp, PgDn) send multi-byte escape
+ *     sequences: ESC (0x1b) + `[` (CSI, followed by optional parameter bytes
+ *     0x30..0x3f, intermediate bytes 0x20..0x2f, and a final byte 0x40..0x7e),
+ *     or ESC + `O` (SS3, an alternate introducer used in application cursor
+ *     mode, parsed by the same scanner here).
+ *   - Ambiguity: pressing literal `Esc` also sends a single `0x1b`. That is
  *     why `has_incomplete_escape()` + `ESC_DELAY_MS` (100 ms) waits briefly
  *     for follow-up bytes before deciding a trailing `0x1b` was a lone Esc.
  */
@@ -1105,13 +1149,15 @@ static void picker_move(picker_t *p, action_t act) {
 		next = find_selectable(p, n - 1, -1);
 		break;
 	case ACT_PAGE_UP: {
-		int target = clamp_int(p->cursor - page, 0, n - 1);
+		/* Bound before subtracting to avoid signed integer overflow. */
+		int target = (p->cursor < page) ? 0 : (p->cursor - page);
 		next = find_selectable(p, target, -1);
 		if (next < 0) next = find_selectable(p, target + 1, 1);
 		break;
 	}
 	case ACT_PAGE_DOWN: {
-		int target = clamp_int(p->cursor + page, 0, n - 1);
+		/* Bound before adding to avoid signed integer overflow. */
+		int target = (page > n - 1 - p->cursor) ? (n - 1) : (p->cursor + page);
 		next = find_selectable(p, target, 1);
 		if (next < 0) next = find_selectable(p, target - 1, -1);
 		break;
@@ -1155,7 +1201,7 @@ static int csi_sequence_end(const uint8_t *b, size_t len) {
 		/* ECMA-48 final byte (0x40..0x7e), or rxvt's '$' terminator after digits. */
 		if ((c >= 0x40 && c <= 0x7e) || (c == '$' && digits_only && i > 2))
 			return (int)(i + 1);
-		/* Parameter/intermediate bytes must lie in 0x20..0x3f. */
+		/* Intermediate bytes (0x20..0x2f) and parameter bytes (0x30..0x3f). */
 		if (c < 0x20 || c > 0x3f) return -1;
 		digits_only = digits_only && (c >= '0' && c <= '9');
 	}
@@ -1200,7 +1246,7 @@ static action_t decode_escape_key(const uint8_t *b, size_t len, size_t *consumed
 	}
 	if (b[1] != '[' && b[1] != 'O') {
 		/* Alt+<normal char>: ignore the whole Alt-modified character cleanly. */
-		*consumed = alt + 1 + utf8_char_len(b + 1, len - 1);
+		*consumed = alt + 1 + mb_char_len(b + 1, len - 1);
 		return ACT_NONE;
 	}
 
@@ -1249,17 +1295,18 @@ static action_t decode_next_key(const uint8_t *b, size_t len, size_t *consumed) 
 	case CTRL_KEY('l'):
 		return ACT_REDRAW;
 	default:
-		*consumed = utf8_char_len(b, len);
+		*consumed = mb_char_len(b, len);
 		return ACT_NONE;
 	}
 }
 
 /*
- * Drain all currently buffered input bytes, then paint ONCE.
+ * Process all bytes currently in `keybuf`, then paint once at the end.
  *
- * [Performance: input coalescing] If you hold down `j` and the OS delivers 8
- * keypresses in one `read()`, we advance `p->cursor` 8 times in memory and
- * render only a single final frame instead of 8 redundant screen paints.
+ * [Performance: movement coalescing] If holding `j` delivers multiple bytes in
+ * one `read()`, movement actions update `p->cursor` in memory before a single
+ * final draw. `ACT_REDRAW` (Ctrl-L) repaints immediately; accept/abort return
+ * early. (Any further bytes still queued in the kernel wait for the next loop.)
  *
  * Returns EXIT_OK (0) on accept, EXIT_ABORT (130) on abort, or -1 to continue.
  */
@@ -1281,25 +1328,25 @@ static int handle_input_bytes(picker_t *p, const uint8_t *b, size_t len) {
 
 
 /* =============================================================================
- * §9  Event Loop & Signal Architecture (run_picker)
+ * [§9] Event Loop & Signal Architecture (run_picker)
  * =============================================================================
  * This is the heart of the interactive session.
  *
  * [Unix systems classic: race-free signals with `sigprocmask` + `pselect`]
- * Naive code checks `if (got_winch)` and then calls `select()`. What if a
- * SIGWINCH arrives *between* the `if` check and entering `select()`? Then
- * `got_winch` becomes 1, but `select()` still goes to sleep waiting for a key,
- * ignoring the resize until you type something!
+ * Naive code checks `if (got_winch)` and then calls `select()`. If a SIGWINCH
+ * arrives *between* the `if` check and entering `select()`, `got_winch` flips
+ * to 1, yet `select()` still sleeps until a keypress — ignoring the resize.
  *
  * Solution:
  *   1. Block SIGWINCH/SIGINT/SIGTERM/SIGHUP/SIGQUIT with `sigprocmask()`
- *      BEFORE entering the loop (saving the original mask in `orig_mask`).
- *   2. Pass `&orig_mask` to `pselect()`. The kernel **atomically** unblocks
- *      those signals and puts the process to sleep in a single step.
- *   3. If a signal was already pending (or arrives while sleeping), the
- *      handler flips our `volatile sig_atomic_t` flag, `pselect()` wakes up
- *      with EINTR, the kernel re-blocks the signals before returning, and the
- *      loop handles the flag immediately with zero race window.
+ *      before entering the loop (saving the inherited mask in `orig_mask`).
+ *   2. Pass `&orig_mask` to `pselect()`. The kernel atomically installs
+ *      `orig_mask` and puts the process to sleep in one step.
+ *   3. If an unblocked signal in `orig_mask` was pending (or arrives while
+ *      sleeping), its handler sets our flag, `pselect()` returns EINTR, the
+ *      kernel restores the blocked mask, and our loop handles the flag right
+ *      away with no check-before-sleep race. (During the short timed waits in
+ *      `tty_wait_readable()`, signals stay blocked until control returns here.)
  */
 
 static void install_signal_handlers(sigset_t *orig_mask) {
@@ -1415,9 +1462,10 @@ static int run_picker(item_vec_t items, int init_cursor, int *chosen_out) {
 /*
  * [C idiom: `goto cleanup;` single-exit teardown]
  * C doesn't have `defer` (Go) or RAII destructors (C++/Rust). Jumping to one
- * shared cleanup label at the end of a function is standard idiomatic C
- * (used heavily in the Linux kernel) to guarantee resources and terminal state
- * are always restored on every exit path without duplicating teardown code.
+ * shared cleanup label at the end of a function is standard idiomatic C (used
+ * heavily in the Linux kernel) to keep normal and error teardown in one place.
+ * Terminal restoration is still best-effort (`tcsetattr()` errors are ignored,
+ * and uncatchable signals like SIGKILL bypass cleanup).
  */
 cleanup:
 	*chosen_out = p.cursor;
@@ -1443,11 +1491,11 @@ cleanup:
 
 
 /* =============================================================================
- * §10  Entry Point (main)
+ * [§10] Entry Point (main)
  * =============================================================================
  * High-level program flow:
- *   validate stdin -> enable UTF-8 locale -> read stdin into 1 flat buffer ->
- *   slice lines with zero copies -> run interactive picker on /dev/tty ->
+ *   validate stdin -> enable multibyte locale -> read stdin into 1 flat buffer
+ *   -> slice lines without copying -> run interactive picker on /dev/tty ->
  *   print chosen value to stdout -> free & exit.
  */
 
@@ -1459,19 +1507,21 @@ int main(int argc, char **argv) {
 	}
 
 	/*
-	 * Enable a UTF-8 character locale so `mbrtowc()` and `wcwidth()` know how
-	 * to decode multi-byte UTF-8 and measure wide CJK/emoji characters.
+	 * Enable a multibyte character locale (preferring UTF-8) so `mbrtowc()`
+	 * and `wcwidth()` decode multibyte input and estimate character widths.
 	 *
-	 * By default, every C program starts in the 1-byte "C" locale (MB_CUR_MAX
-	 * == 1). We try the user's environment locale ("") first, and fall back
-	 * through common UTF-8 locale names if LANG/LC_CTYPE is unset or "C".
+	 * Every C program starts in the 1-byte "C" locale (MB_CUR_MAX == 1). We
+	 * try the environment's locale ("") first; if that fails or stays single-
+	 * byte, we try common UTF-8 locale names. Note that `MB_CUR_MAX > 1` only
+	 * indicates a multibyte locale (not strictly UTF-8), and all fallbacks can
+	 * fail on minimal systems.
 	 */
 	if (!setlocale(LC_CTYPE, "") || MB_CUR_MAX == 1) {
 		if (!setlocale(LC_CTYPE, "C.UTF-8") && !setlocale(LC_CTYPE, "UTF-8"))
 			setlocale(LC_CTYPE, "en_US.UTF-8");
 	}
 
-	/* Last-resort safety net so even exit() in xrealloc() restores the TTY. */
+	/* Safety net so `exit()` in `die_oom()` still attempts to restore the TTY. */
 	atexit(tty_restore);
 
 	buf_t stdin_buf = {0};
